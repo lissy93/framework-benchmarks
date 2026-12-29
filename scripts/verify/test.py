@@ -132,7 +132,7 @@ def run_test_with_timeout_and_parsing(command: List[str], timeout: int = 300) ->
 
 def format_duration(milliseconds: int) -> str:
     """Format duration in a human-readable format."""
-    seconds = milliseconds / 1000
+    seconds = round(milliseconds / 1000, 1)
     if seconds < 60:
         return f"{seconds:.1f}s"
     minutes = int(seconds // 60)
