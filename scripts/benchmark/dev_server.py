@@ -20,7 +20,10 @@ from base import BenchmarkRunner, BenchmarkResult
 console = Console()
 
 SCRIPT_SRC_RE = re.compile(r'''<script\b[^>]*\bsrc=["']([^"']+)["']''', re.IGNORECASE)
+INLINE_SCRIPT_RE = re.compile(r'<script\b[^>]*>(.*?)</script>', re.IGNORECASE | re.DOTALL)
 STATIC_IMPORT_RE = re.compile(r'''\b(?:import|export)\s*(?:[^"';()]*?\bfrom\s*)?["']([^"']+)["']''')
+# Only calls with a fixed path: import("./app.js"), not import(base + name)
+DYNAMIC_IMPORT_RE = re.compile(r'''\bimport\(\s*(?:/\*.*?\*/\s*)*["']([^"']+)["']\s*[,)]''')
 
 
 class DevServerRunner(BenchmarkRunner):
@@ -124,7 +127,8 @@ class DevServerRunner(BenchmarkRunner):
                         # Accept if it looks like a development app
                         if any(keyword in content for keyword in ["weather", "vite", "<!doctype html", "webpack", "hmr", "hot"]):
                             # Servers that compile on request are not ready until the page scripts are served
-                            self._fetch_page_scripts(url, response.text)
+                            response.encoding = "utf-8"
+                            self._fetch_page_scripts(url, response.text, start_time + timeout)
                             total_time = time.time() - start_time
                             console.print(f"[dim]✅ Dev server ready on port {try_port} in {total_time:.2f}s[/dim]")
                             return total_time, try_port
@@ -147,25 +151,43 @@ class DevServerRunner(BenchmarkRunner):
         
         raise TimeoutError(f"Dev server did not become ready on any port within {timeout}s")
     
-    def _fetch_page_scripts(self, page_url: str, html: str, max_modules: int = 2000):
-        """Fetch the page scripts and their static imports, as a browser does before the app runs."""
+    def _find_imports(self, base_url: str, code: str) -> List[str]:
+        """Return the URLs of the modules imported by path in a script."""
+        specs = STATIC_IMPORT_RE.findall(code) + DYNAMIC_IMPORT_RE.findall(code)
+        return [urljoin(base_url, spec) for spec in specs if spec.startswith(("/", "./", "../"))]
+
+    def _fetch_page_scripts(self, page_url: str, html: str, deadline: float, max_modules: int = 2000):
+        """Fetch the page scripts and their imports, as a browser does before the app runs."""
         origin = urlparse(page_url).netloc
         pending = [urljoin(page_url, src) for src in SCRIPT_SRC_RE.findall(html)]
+        for code in INLINE_SCRIPT_RE.findall(html):
+            pending.extend(self._find_imports(page_url, code))
         seen = set()
         while pending and len(seen) < max_modules:
             url = pending.pop()
             if url in seen or urlparse(url).netloc != origin:
                 continue
             seen.add(url)
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                raise TimeoutError("Dev server did not serve all the page scripts in time")
+            # Not a RequestException, or the caller would retry instead of failing the run
             try:
-                response = requests.get(url, timeout=30)
-            except requests.RequestException:
-                continue
+                response = requests.get(url, timeout=remaining)
+            except requests.Timeout:
+                raise TimeoutError(f"Dev server timed out serving {url}")
+            except requests.RequestException as e:
+                raise RuntimeError(f"Dev server failed to serve {url}: {e}")
+            # Vite re-bundled its dependencies and wants a page reload, so let the caller retry
+            if response.status_code == 504:
+                raise requests.RequestException(f"Dev server returned 504 for {url}")
+            if response.status_code >= 500:
+                raise RuntimeError(f"Dev server returned {response.status_code} for {url}")
+            # A 404 can be an import mentioned in a comment
             if response.status_code != 200:
                 continue
-            for spec in STATIC_IMPORT_RE.findall(response.text):
-                if spec.startswith(("/", "./", "../")):
-                    pending.append(urljoin(url, spec))
+            response.encoding = "utf-8"
+            pending.extend(self._find_imports(url, response.text))
 
     def _measure_hmr_speed(self, framework_dir: Path, port: int) -> Tuple[float, float]:
         """Measure HMR speed by modifying a source file and timing the response."""
